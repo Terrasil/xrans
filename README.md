@@ -1,17 +1,25 @@
 # XRANS
 
-Eksperymentalny szyfr strumieniowy w C++23/26. Biblioteka działa na buforach użytkownika i nie alokuje pamięci dynamicznie w rdzeniu. Kompilator automatycznie wektoryzuje obliczenia dla niezależnych bloków. Rozmiar stanu, liczbę rund i stopień równoległości ustala się podczas kompilacji.
+XRANS is an experimental, header-only stream cipher for C++23 and C++26. It processes independent blocks in parallel to help compilers auto-vectorize the code and exploit instruction-level parallelism across platforms. The core operates on caller-provided buffers without allocating memory on the heap.
 
-**Wyłącznie do badań na danych syntetycznych.** Warianty 4 i 5 rund ujawniają zależność między blokami tekstu jawnego. Dla 6 do 24 rund bezpieczeństwo pozostaje nieustalone. Domyślne 512/12 jest punktem odniesienia do testów. XRANS nie uwierzytelnia danych. Zmiana bitu szyfrogramu zmienia odpowiedni bit po odszyfrowaniu. Błędny klucz lub nonce nie powoduje błędu funkcji `decrypt`.
+You can configure the state size, round count, and degree of parallelism at compile time.
 
-## Integracja
+> [!WARNING]
+> **Use XRANS only for research with synthetic data.** The 4-round and 5-round variants leak information about the plaintext. The security of variants with 6 to 24 rounds remains unverified. The default configuration uses a 512-bit state and 12 rounds as a benchmark baseline.
+>
+> XRANS provides no authentication. Flipping a ciphertext bit flips the corresponding plaintext bit after decryption. `decrypt` cannot detect tampering, an incorrect key, or an incorrect nonce.
 
-Dodaj katalog `include` do ścieżek nagłówków. `<xrans.hpp>` udostępnia rdzeń, a opcjonalny `<xrans/random.hpp>` generuje klucze i nonce z użyciem systemowego źródła losowości. Obie funkcje generatora zwracają pusty `std::optional`, jeśli źródło jest niedostępne lub zgłosi błąd.
+## Quick start
+
+Add the `include` directory to your compiler's header search path. Include `<xrans.hpp>` for the core API and `<xrans/random.hpp>` for optional key and nonce generation.
+
+The example encrypts a 4 KiB message into a separate buffer, decrypts it in place, and checks that the result matches the original input.
 
 ```cpp
 #include <xrans.hpp>
 #include <xrans/random.hpp>
 #include <array>
+#include <cstddef>
 
 int main() {
     auto key = xrans::generate_key();
@@ -27,30 +35,47 @@ int main() {
 }
 ```
 
-Zapisz przykład w `main.cpp` obok katalogu `include`. Poniższe polecenie dostraja kod do procesora kompilacji na x86-64 z GCC.
+Save the example as `main.cpp` alongside the `include` directory. To build it with GCC on x86-64 and tune it for the local CPU, run
 
 ```sh
 g++ -std=c++23 -O3 -march=native -mtune=native -mprefer-vector-width=512 -fvect-cost-model=unlimited -fsched-pressure -frename-registers -Iinclude main.cpp -o example
 ```
 
-Na Windows z MinGW-w64 dodaj na końcu `-lbcrypt`, jeśli używasz systemowego generatora. Sam rdzeń nie wymaga dodatkowego linkowania. Stosuj zgodne opcje architektury we wszystkich jednostkach translacji. Przy dystrybucji na inne komputery dopasuj profil instrukcji do docelowych procesorów.
+On Windows with MinGW-w64, append `-lbcrypt` when using the optional random number generator. The core requires no additional libraries.
+
+Use consistent target architecture flags across all translation units. If you distribute binaries to other machines, choose an instruction set supported by the target CPUs.
+
+## Keys and nonces
+
+Keys and nonces are each 32 bytes long. You can construct `xrans::key` and `xrans::nonce` from a `std::array<std::byte, 32>` or generate them with `xrans::generate_key()` and `xrans::generate_nonce()`. Both functions use the operating system's random number generator and return an empty `std::optional` if it is unavailable or fails.
+
+Keep the key secret. You can store the nonce alongside the ciphertext.
+
+**Use a unique nonce for every encryption under the same key.** Each call starts at block zero, including calls that encrypt successive chunks of the same file. XRANS does not track previously used nonces. Reusing a key and nonce pair repeats the keystream and reveals the XOR of the two plaintexts.
+
+For decryption, use the same key, nonce, state size, and round count as for encryption.
 
 ## API
 
-Klucz i nonce mają po 32 bajty. Obiekty `xrans::key` i `xrans::nonce` można również skonstruować z `std::array<std::byte, 32>`. Zachowaj klucz w tajemnicy. Nonce można przechowywać obok szyfrogramu.
-
-**Dla każdego nowego szyfrowania pod tym samym kluczem użyj unikatowego nonce.** Każde wywołanie zaczyna od bloku 0. Dotyczy to również kolejnych fragmentów jednego pliku. Biblioteka nie śledzi wykorzystanych nonce. Powtórzenie pary klucz i nonce powtarza strumień i ujawnia XOR wiadomości. Do odszyfrowania użyj tego samego klucza, nonce, rozmiaru stanu i liczby rund co przy szyfrowaniu.
-
-| Operacja | W miejscu | Osobny bufor |
+| Operation | In place | Separate buffers |
 |---|---|---|
-| Szyfrowanie | `xrans::encrypt(data, key, nonce)` | `xrans::encrypt(src, dst, key, nonce)` |
-| Odszyfrowanie | `xrans::decrypt(data, key, nonce)` | `xrans::decrypt(src, dst, key, nonce)` |
+| Encrypt | `xrans::encrypt(data, key, nonce)` | `xrans::encrypt(src, dst, key, nonce)` |
+| Decrypt | `xrans::decrypt(data, key, nonce)` | `xrans::decrypt(src, dst, key, nonce)` |
 
-Źródło ma typ `std::span<const std::byte>`, a bufor zapisywany `std::span<std::byte>`. Długość wyniku jest równa długości wejścia. Obsługiwane są też puste wiadomości i niepełne bloki. Nadmiarowe bajty celu pozostają bez zmian. Identyczny początek buforów oznacza pracę w miejscu. Funkcje zwracają `false` m.in. dla niedozwolonego nałożenia zakresów, zbyt małego bufora lub przekroczenia limitu długości. `true` potwierdza jedynie wykonanie operacji.
+The source type is `std::span<const std::byte>`. Writable buffers use `std::span<std::byte>`.
 
-Przy wielu wiadomościach można przygotować klucz raz. Dla obiektu `xrans::key k` utwórz `xrans::prepared_key ctx{k}`. Następnie wywołuj `ctx.encrypt(data, nonce)` i `ctx.decrypt(data, nonce)`. Wersje z osobnymi buforami przyjmują `(src, dst, nonce)`.
+- Output length equals input length. Empty messages and partial blocks are supported.
+- If the destination is larger than the input, the remaining bytes stay unchanged.
+- If both buffers start at the same address, the operation runs in place. Other overlaps between the source and the output range are rejected.
+- The functions return `false` for invalid buffer overlap, insufficient destination space, or a message exceeding the configured size limit. A return value of `true` means only that the operation completed.
 
-## Konfiguracja
+### Reusing a prepared key
+
+To process multiple messages with the same key, construct `xrans::prepared_key ctx{k}` once from an `xrans::key` object named `k`. Call `ctx.encrypt(data, nonce)` or `ctx.decrypt(data, nonce)` for in-place operations. The separate-buffer overloads take `(src, dst, nonce)`.
+
+## Compile-time configuration
+
+The following example limits each message to 256 KiB and processes 16 independent states per full batch.
 
 ```cpp
 #include <xrans.hpp>
@@ -62,19 +87,22 @@ using X = xrans::config<xrans::parameters{
     .rounds = 12,
     .batch = 2
 }>;
+
 static_assert(X::parallel_states == 16);
 static_assert(X::batch_bytes == 1024);
 ```
 
-Użyj `X::encrypt`, `X::decrypt` lub `X::prepared_key`. Domyślna konfiguracja jest dostępna jako `xrans::defaults`.
+Use `X::encrypt`, `X::decrypt`, or `X::prepared_key` to apply this configuration. The default configuration is available as `xrans::defaults`.
 
-| Parametr | Dozwolone wartości | Domyślnie |
+| Parameter | Allowed values | Default |
 |---|---|---|
 | `state_bits` | 512, 1024, 1536, 2048 | 512 |
-| `lanes` | 1, 2, 4, 8 | 8 dla AVX-512F, 4 dla AVX2, poza tym 2 |
-| `max_message_bytes` | 0 do SIZE_MAX | SIZE_MAX |
-| `rounds` | 4 do 24 | 12 |
-| `allow_reduced_rounds` | `true` wymagane poniżej 12 rund | `false` |
-| `batch` | 1 lub 2, dodatkowo 4 dla 512 bitów. Przy `lanes=1` wyłącznie 1 | 2 dla 512 bitów i `lanes>1`, poza tym 1 |
+| `lanes` | 1, 2, 4, 8 | 8 with AVX-512F, 4 with AVX2, otherwise 2 |
+| `max_message_bytes` | 0 through `SIZE_MAX` | `SIZE_MAX` |
+| `rounds` | 4 through 24 | 12 |
+| `allow_reduced_rounds` | `true` or `false`. Set to `true` for fewer than 12 rounds. | `false` |
+| `batch` | 1 or 2, plus 4 for a 512-bit state. Only 1 is allowed when `lanes == 1`. | 2 for a 512-bit state with `lanes > 1`, otherwise 1 |
 
-Zmiana `state_bits` lub `rounds` zmienia strumień. Parametry `lanes` i `batch` określają liczbę równolegle przetwarzanych stanów i nie zmieniają wyniku. Dla pełnej partii `batch_bytes = (state_bits / 8) * lanes * batch`.
+Changing `state_bits` or `rounds` changes the keystream. Changing `lanes` or `batch` affects how many states the implementation processes in parallel while preserving the output.
+
+A full batch contains `lanes * batch` states and processes `(state_bits / 8) * lanes * batch` bytes.
